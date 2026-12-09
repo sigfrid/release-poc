@@ -1,0 +1,55 @@
+name: automatic-release
+
+on:
+  repository_dispatch:
+    types: [release]
+
+jobs:
+  release:
+    # https://github.com
+    runs-on: ubuntu-24.04
+    env:
+      MILESTONE: ${{ github.event.client_payload.milestone }}
+      GITHUB_TOKEN: ${{ secrets.RELEASE_ACCESS_TOKEN }}
+
+    steps:
+      - name: Validate payload
+        run: |
+          if [ -z "$MILESTONE" ]; then
+            echo "Error: 'milestone' is missing from client_payload."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run checks
+        uses: inforlife/check-release-action@1.2.0
+        env:
+          GITHUB_ACCESS_TOKEN: ${{ secrets.RELEASE_ACCESS_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_MILESTONE: ${{ env.MILESTONE }}
+
+      - name: Release milestone
+        run: |
+          gh release create "$MILESTONE" --generate-notes
+
+      - name: Close milestone
+        run: |
+          MILESTONES=$(gh api --paginate \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "/repos/${{ github.repository }}/milestones")
+          MILESTONE_NUMBER=$(jq -r --arg title "$MILESTONE" '.[] | select(.title == $title) | .number' <<< "$MILESTONES")
+
+          if [ -z "$MILESTONE_NUMBER" ]; then
+            echo "Error: Open milestone '$MILESTONE' not found."
+            exit 1
+          fi
+
+          gh api \
+            --method PATCH \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "/repos/${{ github.repository }}/milestones/$MILESTONE_NUMBER" \
+            -f "state=closed"

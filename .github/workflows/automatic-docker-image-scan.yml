@@ -1,0 +1,70 @@
+name: automatic-docker-image-scan
+
+on:
+  registry_package:
+    types: [published]
+
+jobs:
+  docker-scan:
+    # Ignore events without an actual image tag.
+    # This also avoids duplicate scans for multi-platform images.
+    if: >-
+      ${{
+        github.event.registry_package.package_version.container_metadata.tag.name != ''
+      }}
+
+    # https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Get published image tag
+        id: image
+        env:
+          TAG: ${{ github.event.registry_package.package_version.container_metadata.tag.name }}
+        run: |
+          if [[ -z "$TAG" ]]; then
+            echo "::error::Could not determine published image tag."
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Published image tag: $TAG"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ github.token }}
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}:${{ steps.image.outputs.tag }}
+          format: table
+          ignore-unfixed: false
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          github-pat: ${{ github.token }}
+          output: trivy.txt
+        env:
+          TRIVY_DISABLE_VEX_NOTICE: false
+
+      - name: Publish Trivy Output to Summary
+        if: always()
+        env:
+          TAG: ${{ steps.image.outputs.tag }}
+        run: |
+          if [[ -s trivy.txt ]]; then
+            {
+              echo "### Security Output ($TAG)"
+              echo ""
+              echo '```text'
+              cat trivy.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

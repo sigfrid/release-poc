@@ -1,0 +1,29 @@
+name: continuous-integration
+
+on:
+  pull_request:
+    branches:
+      - '*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_name != 'master' }}
+
+jobs:
+  rspec:
+    runs-on: ubuntu-latest
+
+    env:
+      BUNDLE_WITHOUT: development production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          # Reads from .ruby-version by default; specify ruby-version: '3.x' if you don't have that file
+          bundler-cache: true
+
+      - name: Run RSpec
+        run: bundle exec rspec

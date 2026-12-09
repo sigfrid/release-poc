@@ -1,0 +1,179 @@
+name: automatic-image-build-and-push
+
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PRIMARY_REGISTRY: ghcr.io
+  # SECONDARY_REGISTRY: https://example.com
+
+jobs:
+  build-push:
+    # https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      primary_status: ${{ steps.push_primary.outcome }}
+      secondary_status: ${{ steps.push_secondary.outcome }}
+      primary_tags: ${{ steps.meta_primary.outputs.tags }}
+      secondary_tags: ${{ steps.meta_secondary.outputs.tags }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Get Ruby version
+        id: ruby_info
+        run: echo "version=$(tr -d '[:space:]' < .ruby-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # 1. Build ONCE and warm the GHA cache (ready for multi-registry pushes)
+      - name: Build image (cache only)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
+          push: false
+          build-args: |
+            RUBY_VERSION=${{ steps.ruby_info.outputs.version }}
+            RELEASE_TAG=${{ github.ref_name }}
+
+      # 2. Push to Primary Registry (GHCR)
+      - name: Login to GitHub Container Registry (Primary)
+        id: login_primary
+        continue-on-error: true
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.PRIMARY_REGISTRY }}
+          username: ${{ github.repository_owner }}
+          # Create a classic GitHub PAT with write:packages scope
+          # and save it as the GHCR_PAT repository secret.
+          password: ${{ secrets.GHCR_PAT }}
+
+      - name: Extract metadata for GHCR (Primary)
+        id: meta_primary
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.PRIMARY_REGISTRY }}/${{ github.repository }}
+          labels: |
+            service=reaction
+          tags: |
+            type=ref,event=tag
+          flavor: |
+            latest=false
+
+      - name: Push to GHCR (Primary)
+        id: push_primary
+        if: steps.login_primary.outcome == 'success'
+        continue-on-error: true
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          cache-from: type=gha
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            RUBY_VERSION=${{ steps.ruby_info.outputs.version }}
+            RELEASE_TAG=${{ github.ref_name }}
+          labels: ${{ steps.meta_primary.outputs.labels }}
+          tags: ${{ steps.meta_primary.outputs.tags }}
+
+      # 3. Push to Secondary Registry (Uncomment and configure when adding a secondary registry)
+      # - name: Login to Secondary Registry
+      #   id: login_secondary
+      #   continue-on-error: true
+      #   uses: docker/login-action@v4
+      #   with:
+      #     registry: ${{ env.SECONDARY_REGISTRY }}
+      #     username: ${{ secrets.SECONDARY_REGISTRY_USER }}
+      #     password: ${{ secrets.SECONDARY_REGISTRY_TOKEN }}
+      #
+      # - name: Extract metadata for Secondary Registry
+      #   id: meta_secondary
+      #   uses: docker/metadata-action@v5
+      #   with:
+      #     images: ${{ env.SECONDARY_REGISTRY }}/${{ vars.SECONDARY_REGISTRY_PROJECT }}/${{ github.event.repository.name }}
+      #     labels: |
+      #       service=reaction
+      #     tags: |
+      #       type=ref,event=tag
+      #     flavor: |
+      #       latest=false
+      #
+      # - name: Push to Secondary Registry
+      #   id: push_secondary
+      #   if: steps.login_secondary.outcome == 'success'
+      #   continue-on-error: true
+      #   uses: docker/build-push-action@v7
+      #   with:
+      #     context: .
+      #     cache-from: type=gha
+      #     platforms: linux/amd64
+      #     push: true
+      #     build-args: |
+      #       RUBY_VERSION=${{ steps.ruby_info.outputs.version }}
+      #       RELEASE_TAG=${{ github.ref_name }}
+      #     labels: ${{ steps.meta_secondary.outputs.labels }}
+      #     tags: ${{ steps.meta_secondary.outputs.tags }}
+
+      # 4. Fail the job ONLY if all configured registries failed
+      - name: Verify at least one registry succeeded
+        if: steps.push_primary.outcome != 'success' && steps.push_secondary.outcome != 'success'
+        run: |
+          echo "::error::Primary (GHCR) registry push failed (and no Secondary registry succeeded)!"
+          exit 1
+
+  notify-build-push:
+    runs-on: ubuntu-24.04
+    needs: [build-push]
+    if: always() && (needs.build-push.result == 'success' || needs.build-push.result == 'failure')
+
+    permissions: {}
+
+    env:
+      PRIMARY_STATUS: ${{ needs.build-push.outputs.primary_status }}
+      SECONDARY_STATUS: ${{ needs.build-push.outputs.secondary_status }}
+      PRIMARY_TAGS: ${{ needs.build-push.outputs.primary_tags }}
+      SECONDARY_TAGS: ${{ needs.build-push.outputs.secondary_tags }}
+      TEAMS_WEBHOOK: ${{ secrets.MICROSOFT_TEAMS_URL }}
+
+    steps:
+      - name: Post per-registry deployment status to MS Teams
+        run: |
+          notify_registry() {
+            local LABEL="$1"
+            local STATUS="$2"
+            local TAGS="$3"
+
+            if [ "$STATUS" = "success" ]; then
+              printf -v MESSAGE '✅ **%s**: Image published successfully\n\n**Tags:**\n%s' "$LABEL" "$TAGS"
+            else
+              MESSAGE="🚨 **${LABEL}**: Image push failed (status: ${STATUS:-not reached})"
+            fi
+
+            jq -n --arg text "$MESSAGE" '{text: $text}' | \
+              curl -fsS -H 'Content-Type: application/json' -d @- "$TEAMS_WEBHOOK"
+          }
+
+          # 1. Always notify for Primary Registry (GHCR)
+          notify_registry "Primary (GHCR)" "$PRIMARY_STATUS" "$PRIMARY_TAGS"
+
+          # 2. Notify for Secondary Registry only when enabled (SECONDARY_STATUS is non-empty)
+          if [ -n "$SECONDARY_STATUS" ]; then
+            notify_registry "Secondary Registry" "$SECONDARY_STATUS" "$SECONDARY_TAGS"
+          fi
+
+  # Keep referenced manifests until manifest-aware cleanup is available.
